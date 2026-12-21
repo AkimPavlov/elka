@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Ёлка в снежном лесу</title>
+<meta name="claude:search" content="Интерактивная 3D-сцена: заснеженная рождественская ёлка с гирляндой, шарами и звездой на поляне, вдали зимний лес. Можно вращать камеру, приближать, менять время суток и цвет гирлянды, включать снегопад и делать фото. Christmas tree WebGL scene.">
+<meta name="description" content="Рождественская ель в реальном времени: собственный движок освещения на WebGL2.">
+<meta name="theme-color" content="#0a1020">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 2l6 9h-3l6 8h-4l6 8H5l6-8H7l6-8h-3z' fill='%23295c3f'/%3E%3Ccircle cx='16' cy='3.5' r='2.5' fill='%23ffc35a'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<canvas id="view" aria-label="Заснеженная рождественская ель с гирляндой. Перетаскивайте, чтобы осмотреть; колесо — приблизить."></canvas>
+<div id="load" role="status">
+  <p id="label">Готовлю сцену</p>
+  <div id="track"><i id="bar"></i></div>
+  <p id="why"></p>
+</div>
+<nav id="ui" aria-label="Настройки сцены">
+  <div class="set" role="group" aria-label="Время суток">
+    <button data-sky="dusk">Сумерки</button><button data-sky="night">Лунная ночь</button><button data-sky="dawn">Рассвет</button>
+  </div>
+  <div class="set" role="group" aria-label="Гирлянда">
+    <button data-gar="warm">Тёплая</button><button data-gar="color">Цветная</button><button data-gar="ice">Ледяная</button><button data-gar="off">Без огней</button>
+  </div>
+  <div class="set">
+    <button id="snow">Снегопад</button><button id="photo">Сделать фото</button>
+  </div>
+</nav>
+<div id="shot" aria-live="polite">
+  <span class="wait">Проявляю снимок <b id="count">0 %</b></span>
+  <button id="save" class="fin">Скачать PNG</button><button id="cancel">Вернуться</button>
+</div>
+<dialog id="print"><img alt="Готовый снимок ёлки"><form method="dialog"><span>Сохраните через правую кнопку мыши или долгим нажатием.</span><button>Закрыть</button></form></dialog>
+<noscript>Для этой сцены нужен JavaScript.</noscript>
+<script src="src/math.js"></script>
+<script src="src/gl.js"></script>
+<script src="src/tree.js"></script>
+<script src="src/terrain.js"></script>
+<script src="src/shaders.js"></script>
+<script src="src/engine.js"></script>
+<script src="src/main.js"></script>
+</body>
+</html>

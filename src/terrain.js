@@ -42,7 +42,7 @@ const Terrain = (() => {
     const near = (x, z) => { const u = clamp((x + EXT) / px - .5, 0, N - 1.01), v = clamp((z + EXT) / px - .5, 0, N - 1.01), i = u | 0, j = v | 0, a = u - i, b = v - j, q = i + N * j; return lerp(lerp(h[q], h[q + 1], a), lerp(h[q + N], h[q + N + 1], a), b); };
     const height = (x, z) => { const e = Math.max(Math.abs(x), Math.abs(z)), k = smooth(EXT * .98, EXT * .84, e); return k <= 0 ? macro(x, z) : k >= 1 ? near(x, z) : lerp(macro(x, z), near(x, z), k); };
     // полярная сетка: густо у ёлки, редко у горизонта
-    const S = 640, rs = [0.02]; while (rs[rs.length - 1] < 900) { const r = rs[rs.length - 1]; rs.push(r + Math.max(.03, r * .0115)); }
+    const S = 512, rs = [0.02]; while (rs[rs.length - 1] < 900) { const r = rs[rs.length - 1]; rs.push(r + Math.max(.03, r * .0125)); }
     const v = new Float32Array(rs.length * S * 6), ix = new Uint32Array((rs.length - 1) * S * 6); let q = 0, w = 0;
     rs.forEach((r, i) => { for (let s = 0; s < S; s++) { const a = s / S * 2 * Math.PI, x = Math.cos(a) * r, z = Math.sin(a) * r, y = height(x, z), e = Math.max(.02, r * .01), dx = (height(x + e, z) - height(x - e, z)) / (2 * e), dz = (height(x, z + e) - height(x, z - e)) / (2 * e), l = Math.hypot(dx, 1, dz); v.set([x, y, z, -dx / l, 1 / l, -dz / l], q); q += 6;
       if (i) { const t = (s + 1) % S, A = (i - 1) * S, B = i * S; ix.set([A + s, A + t, B + s, A + t, B + t, B + s], w); w += 6; } } });
@@ -51,15 +51,33 @@ const Terrain = (() => {
   function forest(height, variants) {
     const r = makeRng(99), list = [];
     const add = (rad, a, h) => { const x = Math.sin(a) * rad, z = Math.cos(a) * rad; list.push([x, height(x, z), z, h, (r() * variants) | 0, r(), r() < .5 ? 0 : 1, r()]); };
+    const far = (x, z, gap) => { for (const t of list) if (Math.abs(t[0] - x) < gap && Math.abs(t[2] - z) < gap) return false; return true; };
+    const edgeAt = a => 19 + 13 * Noise.n2(Math.sin(a) * 2.2 + 9, Math.cos(a) * 2.2 + 4) + 7 * Noise.n2(Math.sin(a) * 7 + 9, Math.cos(a) * 7 + 4);
     let tries = 0;
-    while (list.length < 5200 && tries++ < 60000) {
-      const u = r(), rad = 17 + 430 * Math.pow(u, 1.75), a = r() * 6.28319, x = Math.sin(a) * rad, z = Math.cos(a) * rad;
-      const edge = 19 + 13 * Noise.n2(Math.sin(a) * 2.2 + 9, Math.cos(a) * 2.2 + 4) + 7 * Noise.n2(Math.sin(a) * 7 + 9, Math.cos(a) * 7 + 4);
+    while (list.length < 4300 && tries++ < 60000) {
+      const u = r(), rad = 17 + 430 * Math.pow(u, 1.75), a = r() * 6.28319, x = Math.sin(a) * rad, z = Math.cos(a) * rad, edge = edgeAt(a);
       if (rad < edge) continue; if (rad > edge + 6 && Noise.fbm2(x * .018 + 7, z * .018, 2) < .34) continue;
-      const gap = 1.5 + rad * .012; let ok = true; if (rad < 90) for (const t of list) if (Math.abs(t[0] - x) < gap && Math.abs(t[2] - z) < gap) { ok = false; break; }
-      if (ok) add(rad, a, lerp(4.5, 13.5, Math.pow(r(), .75)) * (rad < edge + 5 ? .72 : 1));
+      if (rad < 90 && !far(x, z, 1.5 + rad * .012)) continue;
+      add(rad, a, lerp(4.5, 13.5, Math.pow(r(), .75)) * (rad < edge + 5 ? .72 : 1));
     }
-    const o = new Float32Array(list.length * 8); list.forEach((t, i) => o.set([t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]], i * 8)); return o;
+    // подрост: молодые ёлочки на опушке
+    for (let i = 0; i < 900; i++) { const a = r() * 6.28319, e = edgeAt(a), rad = e + lerp(-3.5, 26, r() * r()), x = Math.sin(a) * rad, z = Math.cos(a) * rad; if (rad < 15.5 || Noise.n2(x * .22 + 3, z * .22) < .52 || !far(x, z, 1.1)) continue; add(rad, a, lerp(.8, 3.4, r() * r())); }
+    const o = new Float32Array(list.length * 8); list.forEach((t, i) => o.set(t, i * 8)); return o;
+  }
+  /* сухая трава, торчащая из-под снега: изогнутые ленты [позиция, нормаль] */
+  function grass(height) {
+    const r = makeRng(41), v = [], ix = [], R = (a, b) => a + (b - a) * r();
+    for (let t = 0, n = 0; t < 4000 && n < 130; t++) {
+      const x = R(-15, 15), z = R(-15, 15), d = Math.hypot(x, z); if (d < 2.7 || d > 15 || Noise.n2(x * .45 + 20, z * .45 + 3) < .60 || prints.some(p => Math.hypot(p[0] - x, p[1] - z) < .35)) continue; n++;
+      const y = height(x, z), blades = 5 + r() * 13 | 0, H = R(.10, .34);
+      for (let b = 0; b < blades; b++) {
+        const a = R(0, 6.283), lean = R(.12, .75), h = H * R(.5, 1.15), px = x + R(-.05, .05), pz = z + R(-.05, .05), w = R(.0009, .0019), sx = -Math.sin(a), sz = Math.cos(a), kink = r() < .3 ? R(.5, .85) : 9, s0 = v.length / 6;
+        let X = px, Y = y - .03, Z = pz, an = lean * .3; const N = 6;
+        for (let i = 0; i <= N; i++) { const k = i / N, ww = w * (1 - k * .8); for (const g of [-1, 1]) v.push(X + sx * ww * g, Y, Z + sz * ww * g, Math.cos(a) * .6, .5, Math.sin(a) * .6); if (i) { const q = s0 + i * 2; ix.push(q - 2, q - 1, q, q - 1, q + 1, q); } an += lean * .28 + (k > kink ? .9 : 0); X += Math.cos(a) * Math.sin(an) * h / N; Z += Math.sin(a) * Math.sin(an) * h / N; Y += Math.cos(an) * h / N; }
+        if (r() < .35) { const s1 = v.length / 6; for (const [q, g] of [[-1, 0], [0, 1], [1, 0], [0, -1]]) v.push(X + sx * g * .0035, Y + q * .016, Z + sz * g * .0035, Math.cos(a) * .6, .5, Math.sin(a) * .6); ix.push(s1, s1 + 1, s1 + 2, s1, s1 + 2, s1 + 3); } // колосок
+      }
+    }
+    return { v: new Float32Array(v), ix: new Uint32Array(ix) };
   }
   /* RG — нормаль, B — высота, A — белый шум; тайлится */
   function detail() {
@@ -69,5 +87,5 @@ const Terrain = (() => {
     for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) { const q = (i + N * j) * 4, dx = (g(i - 1, j) - g(i + 1, j)) * 4.5, dz = (g(i, j - 1) - g(i, j + 1)) * 4.5, l = Math.hypot(dx, dz, 1); o[q] = (dx / l * .5 + .5) * 255; o[q + 1] = (dz / l * .5 + .5) * 255; o[q + 2] = h[i + N * j] * 255; o[q + 3] = r() * 255; }
     return { N, data: o };
   }
-  return { EXT, build, forest, detail };
+  return { EXT, build, forest, grass, detail };
 })();

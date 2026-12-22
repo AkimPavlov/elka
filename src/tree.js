@@ -15,6 +15,8 @@ const Tree = (() => {
     tubes.push({ pts: tpts, sides: 14, k: 0 });
     for (let y = H * .93; y < H; y += .055) twig(trunk(y), V.norm([R(-.05, .05), 1, R(-.05, .05)]), .065, y + .055 >= H, 0);
 
+    for (let y = H * .925; y < H * .985; y += H * .012) { const n = 4, a0 = R(0, 6), l = lerp(.13, .045, (y / H - .925) / .06); for (let i = 0; i < n; i++) { const a = a0 + i * 1.571 + R(-.3, .3), e = R(.55, .95); twig(trunk(y), [Math.cos(a) * Math.cos(e), Math.sin(e), Math.sin(a) * Math.cos(e)], l * R(.8, 1.15), true, 3); } }
+
     const crown = t => Math.pow(1 - t, o.shape || .82) * o.R * (1 - .22 * Math.exp(-t * 14)) + .035;
 
     function sprout(p, d, len, lvl, sideHint) {
@@ -39,7 +41,7 @@ const Tree = (() => {
     }
 
     function primary(y, az, L, t, weak) {
-      const pitch0 = lerp(o.pitch0 ?? -.10, .72, Math.pow(t, 1.5)) + R(-.09, .09), sag = lerp(.42, .05, t) * R(.7, 1.25), up = lerp(.55, .2, t);
+      const pitch0 = lerp(o.pitch0 ?? -.10, .72, Math.pow(t, o.lift || 1.5)) + R(-.09, .09) * (o.wild || 1), sag = lerp(.42, .05, t) * R(.7, 1.25), up = lerp(.55, .2, t);
       const n = Math.max(3, Math.ceil(L / .05)), ds = L / n; let p = trunk(y), a = az; const bend = R(-.16, .16) / n;
       const pts = []; let alt = rnd() < .5 ? 1 : -1, acc = 0;
       const r0 = (weak ? .006 : .0085) * Math.sqrt(L / 1.0) + .0035;
@@ -67,7 +69,7 @@ const Tree = (() => {
     let y = o.y0 ?? .2, ph = R(0, 6);
     while (y < H * .975) {
       const t = y / H, gap = lerp(o.whorl || .165, .085, t), n = Math.round(lerp(7, 4.6, t) + R(-.5, .5)); ph += 2.4 + R(-.3, .3);
-      for (let i = 0; i < n; i++) primary(y + R(-.03, .03), ph + i * 2 * Math.PI / n + R(-.22, .22), crown(t) * (rnd() < .16 ? R(1.08, 1.24) : R(.80, 1.08)), t, false);
+      for (let i = 0; i < n; i++) primary(y + R(-.03, .03), ph + i * 2 * Math.PI / n + R(-.22, .22), crown(t) * (rnd() < .16 ? R(1.08, 1.24) : R(1 - .2 * (o.wild || 1), 1.08)), t, false);
       const m = Math.round(lerp(5, 2, t) * (o.fill ?? 1));
       for (let i = 0; i < m; i++) { const yy = y + gap * R(.25, .8); if (yy < H * .95) primary(yy, R(0, 6.283), crown(yy / H) * R(.42, .8), yy / H, true); }
       y += gap;
@@ -89,70 +91,78 @@ const Tree = (() => {
     }
   }
 
-  /* ---------- Снежная мантия: сумма ядер -> изоповерхность ---------- */
-  let field = null, rows = null;
-  function snowMesh(tree, cxz, cy, thick, holes = []) {
-    const r = tree.R + .16, nx = Math.ceil(2 * r / cxz), nz = nx, ny = Math.ceil((tree.H + .3) / cy), N = nx * ny * nz;
-    if (!field || field.length < N) { field = new Float32Array(N); rows = new Uint8Array(ny * nz); } else field.fill(0, 0, N);
-    if (rows.length < ny * nz) rows = new Uint8Array(ny * nz); else rows.fill(0);
-    const ox = -r, oy = -.02, oz = -r;
-    const splat = (x, y, z, rh, ru, rd, w) => {
-      const x0 = Math.max(1, Math.ceil((x - rh - ox) / cxz)), x1 = Math.min(nx - 2, Math.floor((x + rh - ox) / cxz));
-      const y0 = Math.max(1, Math.ceil((y - rd - oy) / cy)), y1 = Math.min(ny - 2, Math.floor((y + ru - oy) / cy));
-      const z0 = Math.max(1, Math.ceil((z - rh - oz) / cxz)), z1 = Math.min(nz - 2, Math.floor((z + rh - oz) / cxz));
-      for (let k = z0; k <= z1; k++) { const dz = (oz + k * cxz - z) / rh, dz2 = dz * dz; if (dz2 >= 1) continue;
-        for (let j = y0; j <= y1; j++) { const dy = (oy + j * cy - y), e = dy / (dy > 0 ? ru : rd), s = dz2 + e * e; if (s >= 1) continue;
-          const row = nx * (j + ny * k); rows[j + ny * k] = 1;
-          for (let i = x0; i <= x1; i++) { const dx = (ox + i * cxz - x) / rh, d = s + dx * dx; if (d < 1) { const q = 1 - d; field[row + i] += w * q * q; } }
-        } }
-    };
+  /* Растущий типизированный массив: без миллионов чисел в куче JS */
+  class Grow {
+    constructor(T, n) { this.a = new T(n); this.n = 0; }
+    room(k) { if (this.n + k > this.a.length) { const b = new this.a.constructor(this.a.length * 2); b.set(this.a); this.a = b; } }
+    done() { return this.a.slice(0, this.n); }
+  }
+
+  /* ---------- Снежная мантия: сумма ядер -> изоповерхность ----------
+     Поле считается слоями по D срезов, поэтому мелкая сетка не требует сотен мегабайт. */
+  function snowMesh(tree, cxz, cy, thick, holes = [], vox = null) {
+    const r = tree.R * 1.12 + .2, nx = Math.ceil(2 * r / cxz), nz = nx, ny = Math.ceil((tree.H + .3) / cy), D = 24, iso = .3;
+    const F = new Float32Array(nx * ny * (D + 4)), rows = new Uint8Array(ny * (D + 4)), sy = nx, sz = nx * ny, ox = -r, oy = -.02, oz = -r;
+    const sp = [];
     for (const w of tree.tw) {
       if (w.snow < .1) continue;
       const th = thick * w.snow * (w.tip ? .75 : 1);
       for (const s of [.25, .75]) {
         const p = V.mad(w.p, w.d, w.len * s), j = Noise.n3(p[0] * 31, p[1] * 31, p[2] * 31);
-        splat(p[0], p[1] + .005 + th * .35, p[2], .015 + th * .62 + j * .012, .012 + th * (1.1 + j * .7), .010 + th * .35, .62);
+        sp.push([p[0], p[1] + .005 + th * .35, p[2], .015 + th * .62 + j * .012, .012 + th * (1.1 + j * .7), .010 + th * .35]);
       }
     }
-    for (let k = 1; k < nz - 1; k++) for (let j = 1; j < ny - 1; j++) if (rows[j + ny * k]) { const b = nx * (j + ny * k), Y = (oy + j * cy) * 38, Z = (oz + k * cxz) * 38; for (let i = 1; i < nx - 1; i++) if (field[b + i] > 0) field[b + i] *= .55 + .9 * Noise.n3((ox + i * cxz) * 38 + 80, Y, Z + 80); }
-    for (const h of holes) { // шарам и гирлянде нужно место
-      const x0 = Math.floor((h[0] - h[3] - ox) / cxz), y0 = Math.floor((h[1] - h[3] - oy) / cy), z0 = Math.floor((h[2] - h[3] - oz) / cxz), a = Math.ceil(2 * h[3] / cxz) + 1, b = Math.ceil(2 * h[3] / cy) + 1;
-      for (let k = z0; k <= z0 + a; k++) for (let j = y0; j <= y0 + b; j++) for (let i = x0; i <= x0 + a; i++) {
-        if (i < 0 || j < 0 || k < 0 || i >= nx || j >= ny || k >= nz) continue;
-        const d = Math.hypot(ox + i * cxz - h[0], oy + j * cy - h[1], oz + k * cxz - h[2]) / h[3]; if (d < 1) field[i + nx * (j + ny * k)] *= smooth(.75, 1, d);
+    const pos = new Grow(Float32Array, 1 << 20), idx = new Grow(Uint32Array, 1 << 20);
+    let A = new Int32Array(sz).fill(-1), B = new Int32Array(sz).fill(-1);
+    for (let k0 = 1; k0 < nz - 2; k0 += D) { // срезы k0-1 … k0+D+2 лежат в слое 0 … D+3
+      F.fill(0); rows.fill(0); const zb = k0 - 1, zN = Math.min(D + 4, nz - zb);
+      for (const [x, y, z, rh, ru, rd] of sp) {
+        const z0 = Math.max(0, Math.ceil((z - rh - oz) / cxz) - zb), z1 = Math.min(zN - 1, Math.floor((z + rh - oz) / cxz) - zb); if (z1 < z0) continue;
+        const x0 = Math.max(1, Math.ceil((x - rh - ox) / cxz)), x1 = Math.min(nx - 2, Math.floor((x + rh - ox) / cxz)), y0 = Math.max(1, Math.ceil((y - rd - oy) / cy)), y1 = Math.min(ny - 2, Math.floor((y + ru - oy) / cy));
+        for (let k = z0; k <= z1; k++) { const dz = (oz + (k + zb) * cxz - z) / rh, dz2 = dz * dz; if (dz2 >= 1) continue;
+          for (let j = y0; j <= y1; j++) { const dy = oy + j * cy - y, e = dy / (dy > 0 ? ru : rd), s = dz2 + e * e; if (s >= 1) continue;
+            const row = nx * (j + ny * k); rows[j + ny * k] = 1;
+            for (let i = x0; i <= x1; i++) { const dx = (ox + i * cxz - x) / rh, d = s + dx * dx; if (d < 1) { const q = 1 - d; F[row + i] += .62 * q * q; } } } }
       }
-    }
-    // surface nets
-    const iso = .3, pos = [], idx = [], F = field, sy = nx, sz = nx * ny; let A = new Int32Array(nx * ny).fill(-1), B = new Int32Array(nx * ny).fill(-1);
-    const has = (j, k) => rows[j + ny * k] | rows[j + 1 + ny * k] | rows[j + ny * (k + 1)] | rows[j + 1 + ny * (k + 1)];
-    const cornerG = (q, g, w) => { g[0] += w * (F[q - 1] - F[q + 1]) / cxz; g[1] += w * (F[q - sy] - F[q + sy]) / cy; g[2] += w * (F[q - sz] - F[q + sz]) / cxz; };
-    for (let k = 1; k < nz - 2; k++) {
-      B.fill(-1);
-      for (let j = 1; j < ny - 2; j++) {
-        if (!has(j, k)) continue;
-        for (let i = 1; i < nx - 2; i++) {
-          const q = i + sy * j + sz * k; let mask = 0;
-          for (let c = 0; c < 8; c++) if (F[q + (c & 1) + (c >> 1 & 1) * sy + (c >> 2) * sz] > iso) mask |= 1 << c;
-          if (mask === 0 || mask === 255) continue;
-          let x = 0, y = 0, z = 0, n = 0;
-          for (let c = 0; c < 8; c++) for (let ax = 0; ax < 3; ax++) {
-            if (c >> ax & 1) continue; const c2 = c | 1 << ax; if ((mask >> c & 1) === (mask >> c2 & 1)) continue;
-            const f0 = F[q + (c & 1) + (c >> 1 & 1) * sy + (c >> 2) * sz], f1 = F[q + (c2 & 1) + (c2 >> 1 & 1) * sy + (c2 >> 2) * sz], t = (iso - f0) / (f1 - f0);
-            x += (c & 1) + (ax === 0 ? t : 0); y += (c >> 1 & 1) + (ax === 1 ? t : 0); z += (c >> 2) + (ax === 2 ? t : 0); n++;
+      // рыхлость: крупные комья и мелкая крошка
+      for (let k = 0; k < zN; k++) for (let j = 1; j < ny - 1; j++) if (rows[j + ny * k]) { const b = nx * (j + ny * k), y = oy + j * cy, z = oz + (k + zb) * cxz;
+        for (let i = 1; i < nx - 1; i++) { const f = F[b + i]; if (f > .12 && f < 1.4) { const x = ox + i * cxz; F[b + i] = f * (.42 + .84 * Noise.n3(x * 36 + 80, y * 36, z * 36 + 80) + .34 * Noise.n3(x * 88 + 9, y * 88 + 40, z * 88)); } } }
+      for (const h of holes) { // шарам и гирлянде нужно место
+        const k0h = Math.max(0, Math.floor((h[2] - h[3] - oz) / cxz) - zb), k1h = Math.min(zN - 1, Math.ceil((h[2] + h[3] - oz) / cxz) - zb); if (k1h < k0h) continue;
+        const x0 = Math.floor((h[0] - h[3] - ox) / cxz), x1 = Math.ceil((h[0] + h[3] - ox) / cxz), y0 = Math.floor((h[1] - h[3] - oy) / cy), y1 = Math.ceil((h[1] + h[3] - oy) / cy);
+        for (let k = k0h; k <= k1h; k++) for (let j = Math.max(0, y0); j <= Math.min(ny - 1, y1); j++) for (let i = Math.max(0, x0); i <= Math.min(nx - 1, x1); i++) {
+          const d = Math.hypot(ox + i * cxz - h[0], oy + j * cy - h[1], oz + (k + zb) * cxz - h[2]) / h[3]; if (d < 1) F[i + nx * (j + ny * k)] *= smooth(.75, 1, d); }
+      }
+      // surface nets
+      const kEnd = Math.min(k0 + D, nz - 2);
+      for (let kg = k0; kg < kEnd; kg++) {
+        const k = kg - zb; B.fill(-1);
+        for (let j = 1; j < ny - 2; j++) {
+          const r0 = j + ny * k; if (!(rows[r0] | rows[r0 + 1] | rows[r0 + ny] | rows[r0 + ny + 1])) continue;
+          for (let i = 1; i < nx - 2; i++) {
+            const q = i + sy * j + sz * k; let mask = 0;
+            if (vox && F[q] > iso) vox(ox + i * cxz, oy + j * cy, oz + kg * cxz);
+            for (let c = 0; c < 8; c++) if (F[q + (c & 1) + (c >> 1 & 1) * sy + (c >> 2) * sz] > iso) mask |= 1 << c;
+            if (mask === 0 || mask === 255) continue;
+            let x = 0, y = 0, z = 0, n = 0;
+            for (let c = 0; c < 8; c++) for (let ax = 0; ax < 3; ax++) {
+              if (c >> ax & 1) continue; const c2 = c | 1 << ax; if ((mask >> c & 1) === (mask >> c2 & 1)) continue;
+              const f0 = F[q + (c & 1) + (c >> 1 & 1) * sy + (c >> 2) * sz], f1 = F[q + (c2 & 1) + (c2 >> 1 & 1) * sy + (c2 >> 2) * sz], t = (iso - f0) / (f1 - f0);
+              x += (c & 1) + (ax === 0 ? t : 0); y += (c >> 1 & 1) + (ax === 1 ? t : 0); z += (c >> 2) + (ax === 2 ? t : 0); n++;
+            }
+            x /= n; y /= n; z /= n; let gx = 0, gy = 0, gz = 0;
+            for (let c = 0; c < 8; c++) { const p = q + (c & 1) + (c >> 1 & 1) * sy + (c >> 2) * sz, w = (c & 1 ? x : 1 - x) * (c >> 1 & 1 ? y : 1 - y) * (c >> 2 ? z : 1 - z); gx += w * (F[p - 1] - F[p + 1]) / cxz; gy += w * (F[p - sy] - F[p + sy]) / cy; gz += w * (F[p - sz] - F[p + sz]) / cxz; }
+            const gl = Math.hypot(gx, gy, gz) || 1, v = i + nx * j; B[v] = pos.n / 6; pos.room(6); const P = pos.a; let o = pos.n; P[o++] = ox + (i + x) * cxz; P[o++] = oy + (j + y) * cy; P[o++] = oz + (kg + z) * cxz; P[o++] = gx / gl; P[o++] = gy / gl; P[o++] = gz / gl; pos.n = o;
+            const s0 = mask & 1, quad = (a, b, c, d) => { if (a < 0 || b < 0 || c < 0 || d < 0) return; idx.room(6); const I = idx.a, m = idx.n; I[m] = a; I[m + 3] = a; if (s0) { I[m + 1] = b; I[m + 2] = c; I[m + 4] = c; I[m + 5] = d; } else { I[m + 1] = c; I[m + 2] = b; I[m + 4] = d; I[m + 5] = c; } idx.n = m + 6; };
+            if (s0 !== (mask >> 1 & 1)) quad(A[v - nx], A[v], B[v], B[v - nx]);
+            if (s0 !== (mask >> 2 & 1)) quad(A[v], A[v - 1], B[v - 1], B[v]);
+            if (s0 !== (mask >> 4 & 1)) quad(B[v - 1 - nx], B[v - nx], B[v], B[v - 1]);
           }
-          x /= n; y /= n; z /= n; const g = [0, 0, 0];
-          for (let c = 0; c < 8; c++) cornerG(q + (c & 1) + (c >> 1 & 1) * sy + (c >> 2) * sz, g, (c & 1 ? x : 1 - x) * (c >> 1 & 1 ? y : 1 - y) * (c >> 2 ? z : 1 - z));
-          const nn = V.norm(g);
-          B[i + nx * j] = pos.length / 6; pos.push(ox + (i + x) * cxz, oy + (j + y) * cy, oz + (k + z) * cxz, nn[0], nn[1], nn[2]);
-          const s0 = mask & 1, quad = (a, b, c, d) => { if (a < 0 || b < 0 || c < 0 || d < 0) return; s0 ? idx.push(a, b, c, a, c, d) : idx.push(a, c, b, a, d, c); }, v = i + nx * j;
-          if (s0 !== (mask >> 1 & 1)) quad(A[v - nx], A[v], B[v], B[v - nx]);
-          if (s0 !== (mask >> 2 & 1)) quad(A[v], A[v - 1], B[v - 1], B[v]);
-          if (s0 !== (mask >> 4 & 1)) quad(B[v - 1 - nx], B[v - nx], B[v], B[v - 1]);
         }
+        [A, B] = [B, A];
       }
-      [A, B] = [B, A];
     }
-    return { verts: new Float32Array(pos), index: new Uint32Array(idx), grid: { F, nx, ny, nz, ox, oy, oz, cxz, cy, iso } };
+    return { verts: pos.done(), index: idx.done() };
   }
 
   /* ---------- Прототип веточки: ~N иголок-лент ---------- */
@@ -234,26 +244,40 @@ const Tree = (() => {
   }
 
   /* ---------- Воксели плотности для трассировки света ---------- */
-  function densityGrid(tree, snow, dim, vmin, vsize, groundY) {
+  function densityGrid(tree, dim, vmin, vsize, groundY) {
     const [nx, ny, nz] = dim, sig = new Float32Array(nx * ny * nz), alb = new Float32Array(nx * ny * nz), c = vsize[0] / nx, vol = c * c * c;
     const put = (p, s, a) => { // трилинейная раскладка
-      const f = [0, 1, 2].map(i => (p[i] - vmin[i]) / c - .5), b = f.map(Math.floor);
-      for (let k = 0; k < 8; k++) { const i = b[0] + (k & 1), j = b[1] + (k >> 1 & 1), l = b[2] + (k >> 2); if (i < 0 || j < 0 || l < 0 || i >= nx || j >= ny || l >= nz) continue;
-        const w = (1 - Math.abs(f[0] - i)) * (1 - Math.abs(f[1] - j)) * (1 - Math.abs(f[2] - l)) * s, q = i + nx * (j + ny * l); sig[q] += w; alb[q] += w * a; }
+      const f0 = (p[0] - vmin[0]) / c - .5, f1 = (p[1] - vmin[1]) / c - .5, f2 = (p[2] - vmin[2]) / c - .5, b0 = Math.floor(f0), b1 = Math.floor(f1), b2 = Math.floor(f2);
+      for (let k = 0; k < 8; k++) { const i = b0 + (k & 1), j = b1 + (k >> 1 & 1), l = b2 + (k >> 2); if (i < 0 || j < 0 || l < 0 || i >= nx || j >= ny || l >= nz) continue;
+        const w = (1 - Math.abs(f0 - i)) * (1 - Math.abs(f1 - j)) * (1 - Math.abs(f2 - l)) * s, q = i + nx * (j + ny * l); sig[q] += w; alb[q] += w * a; }
     };
-    for (const w of tree.tw) put(V.mad(w.p, w.d, w.len * .5), w.len * .016 / vol, w.snow * .45);
-    const g = snow.grid, sv = g.cxz * g.cxz * g.cy / vol;
-    for (let k = 0; k < g.nz; k++) for (let j = 0; j < g.ny; j++) { if (!rows[j + g.ny * k]) continue; const y = g.oy + j * g.cy, z = g.oz + k * g.cxz; for (let i = 0; i < g.nx; i++) if (g.F[i + g.nx * (j + g.ny * k)] > g.iso) { const a = Math.floor((g.ox + i * g.cxz - vmin[0]) / c), b = Math.floor((y - vmin[1]) / c), d = Math.floor((z - vmin[2]) / c); if (b < 0) continue; const q = a + nx * (b + ny * d); sig[q] += sv * 70; alb[q] += sv * 70 * .92; } }
-    const out = new Uint8Array(nx * ny * nz * 2);
-    for (let l = 0; l < nz; l++) for (let i = 0; i < nx; i++) {
-      const x = vmin[0] + (i + .5) * c, z = vmin[2] + (l + .5) * c, gy = groundY(x, z), rr = Math.hypot(x, z);
-      for (let j = 0; j < ny; j++) { const q = i + nx * (j + ny * l), y = vmin[1] + (j + .5) * c; let s = sig[q], a = s > 0 ? alb[q] / s : 0;
-        if (rr < tree.H * .019 * (1 - y / tree.H)) s += 30;
-        const gr = clamp((gy - y) / c + .5, 0, 1); if (gr > 0) { a = lerp(a, .9, gr); s += gr * 60; }
-        out[q * 2] = clamp(s / 64 * 255, 0, 255); out[q * 2 + 1] = clamp(a * 255, 0, 255); }
-    }
-    return out;
+    for (const w of tree.tw) for (const s of [.25, .75]) put(V.mad(w.p, w.d, w.len * s), w.len * .008 / vol, w.snow * .45);
+    return {
+      snow: cell => (x, y, z) => { const a = Math.floor((x - vmin[0]) / c), b = Math.floor((y - vmin[1]) / c), d = Math.floor((z - vmin[2]) / c); if (a < 0 || b < 0 || d < 0 || a >= nx || b >= ny || d >= nz) return; const q = a + nx * (b + ny * d), s = cell / vol * 70; sig[q] += s; alb[q] += s * .92; },
+      finish() {
+        const out = new Uint8Array(nx * ny * nz * 2);
+        for (let l = 0; l < nz; l++) for (let i = 0; i < nx; i++) {
+          const x = vmin[0] + (i + .5) * c, z = vmin[2] + (l + .5) * c, gy = groundY(x, z), rr = Math.hypot(x, z);
+          for (let j = 0; j < ny; j++) { const q = i + nx * (j + ny * l), y = vmin[1] + (j + .5) * c; let s = sig[q], a = s > 0 ? alb[q] / s : 0;
+            if (rr < tree.H * .019 * (1 - y / tree.H)) s += 30;
+            const gr = clamp((gy - y) / c + .5, 0, 1); if (gr > 0) { a = lerp(a, .9, gr); s += gr * 60; }
+            out[q * 2] = clamp(s / 64 * 255, 0, 255); out[q * 2 + 1] = clamp(a * 255, 0, 255); }
+        }
+        return out;
+      },
+    };
   }
 
-  return { grow, settle, snowMesh, twigProto, twigInstances, tubeMesh, decorate, densityGrid };
+  /* Для каждой ячейки пространства — 16 ближайших ламп: трассировщик выбирает среди них */
+  function lightGrid(lights, dim, vmin, vsize) {
+    const [nx, ny, nz] = dim, W = 256, H = Math.ceil(nx * ny * nz * 4 / W), o = new Float32Array(W * H * 4).fill(-1), n = lights.length, K = 16, bi = new Int32Array(K), bd = new Float64Array(K);
+    for (let l = 0; l < nz; l++) for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+      const x = vmin[0] + (i + .5) / nx * vsize[0], y = vmin[1] + (j + .5) / ny * vsize[1], z = vmin[2] + (l + .5) / nz * vsize[2]; bd.fill(1e9);
+      for (let q = 0; q < n; q++) { const p = lights[q].p, d = (p[0] - x) ** 2 + (p[1] - y) ** 2 + (p[2] - z) ** 2; if (d >= bd[K - 1]) continue; let k = K - 1; while (k > 0 && bd[k - 1] > d) { bd[k] = bd[k - 1]; bi[k] = bi[k - 1]; k--; } bd[k] = d; bi[k] = q; }
+      o.set(bi, (i + nx * (j + ny * l)) * K);
+    }
+    return { W, H, data: o };
+  }
+
+  return { grow, settle, snowMesh, twigProto, twigInstances, tubeMesh, decorate, densityGrid, lightGrid };
 })();

@@ -13,13 +13,21 @@ vec2 skyUV(vec3 d){float e=asin(clamp(d.y,-1.,1.))/(PI*.5);return vec2(atan(d.z,
 vec3 skyDir(vec2 uv){float s=uv.y*2.-1.,e=sign(s)*s*s*PI*.5,a=(uv.x-.5)*2.*PI;return vec3(cos(e)*cos(a),sin(e),cos(e)*sin(a));}
 `;
 
+  const AGX = `#define CONTRAST 1.46
+#define SATUR 1.28
+vec3 agx(vec3 v){v=mat3(.842479062253094,.0423282422610123,.0423756549057051,.0784335999999992,.878468636469772,.0784336,.0792237451477643,.0791661274605434,.879142973793104)*v;
+  v=(clamp(log2(max(v,1e-10)),-12.47393,4.026069)+12.47393)/16.5;vec3 x=v*v,y=x*x;v=15.5*y*x-40.14*y*v+31.96*y-6.868*x*v+.4298*x+.1191*v-.00232;
+  float l=dot(v,vec3(.2126,.7152,.0722));v=pow(max(v,0.),vec3(CONTRAST));l=pow(max(l,0.),CONTRAST);v=l+SATUR*(v-l);
+  v=mat3(1.19687900512017,-.0528968517574562,-.0529716355144438,-.0980208811401368,1.15190312990417,-.0980434501171241,-.0990297440797205,-.0989611768448433,1.15107367264116)*v;return clamp(v,0.,1.);}
+`;
   /* Освещение: SH-небо, воксельный объём гирлянды, видимость неба, солнце/луна с PCSS */
   const LIGHT = `
 uniform vec3 uCam; uniform float uFrame;
 uniform vec3 uSunDir,uSunCol; uniform vec3 uSH[9];
 uniform sampler2D uSky,uShadow; uniform mat4 uShadowM; uniform vec4 uShadowP; // радиус света, bias, texel, вкл
 uniform sampler3D uVolA,uVolB,uVis,uDens; uniform vec3 uVolMin,uVolSize;
-uniform sampler2D uLights; uniform vec3 uGCol[4]; uniform vec3 uFog; // плотность, спад, —
+uniform sampler2D uLights; uniform vec3 uGCol[4]; uniform vec3 uFog; // плотность, спад, доля цвета неба
+uniform sampler2D uGL,uGV; uniform float uGExt;
 #define SIGMA 64.
 vec3 skyE(vec3 n){return max(uSH[0]+uSH[1]*n.y+uSH[2]*n.z+uSH[3]*n.x+uSH[4]*n.x*n.y+uSH[5]*n.y*n.z+uSH[6]*(3.*n.z*n.z-1.)+uSH[7]*n.x*n.z+uSH[8]*(n.x*n.x-n.y*n.y),vec3(0));}
 vec3 volUV(vec3 p){return (p-uVolMin)/uVolSize;}
@@ -49,12 +57,59 @@ vec3 fog(vec3 c,vec3 p){vec3 d=p-uCam;float L=length(d);d/=L;float k=uFog.x*exp(
 vec3 nearLight(vec3 p,vec3 n,vec4 nl,float wrap){vec3 d=nl.xyz-p;float r2=dot(d,d);float k=1./(r2+.0004)-1./(r2+.0064);return uGCol[int(nl.w)]*k*sat((dot(n,d)/sqrt(r2+1e-6)+wrap)/(1.+wrap));}
 `;
 
+  /* Трассировщик для неподвижного кадра: один путь на пиксель за проход, десятки проходов.
+     Небо и отскоки — косинусный луч через воксели; лампы — взвешенный резервуар (RIS) + луч тени. */
+  const RT = `
+uniform sampler2D uPano,uNG; uniform vec3 uNGd; uniform float uSample; uniform int uNL;
+uint rs; ivec2 rpx;
+void seed(){rpx=ivec2(gl_FragCoord.xy);rs=uint(rpx.x)*1973u+uint(rpx.y)*9277u+uint(uFrame)*26699u+1u;}
+float rnd(){rs=rs*747796405u+2891336453u;uint w=((rs>>((rs>>28u)+4u))^rs)*277803737u;return float((w>>22u)^w)/4294967295.;}
+vec2 rnd2(int dim){return fract(hash3(ivec3(rpx,dim)).xy+uSample*vec2(.7548776662,.5698402910));}
+vec3 ball3(vec2 u){float z=u.x*2.-1.,r=sqrt(max(1.-z*z,0.)),a=u.y*6.28319;return vec3(cos(a)*r,z,sin(a)*r);}
+vec3 cosDir(vec3 n,vec2 u){return normalize(n*1.001+ball3(u));}
+float sun1(vec3 p){vec3 s=(uShadowM*vec4(p,1.)).xyz*.5+.5;return all(greaterThan(s,vec3(0)))&&all(lessThan(s,vec3(1)))?step(s.z-.001,textureLod(uShadow,s.xy,0.).r):1.;}
+// небо, лес и дальний снег — из панорамы, снятой с места ёлки
+vec3 farL(vec3 d){float f=floor(atan(d.x,d.z)/1.5707963+.5),a=f*1.5707963;vec3 F=vec3(sin(a),0,cos(a)),R=vec3(-cos(a),0,sin(a));float k=max(dot(d,F),1e-3),y=d.y/k;
+  if(y>.97)return textureLod(uSky,skyUV(d),0.).rgb;return textureLod(uPano,vec2((clamp(dot(d,R)/k*.5+.5,.002,.998)+mod(f+4.,4.))*.25,max(y,-.97)*.5+.5),0.).rgb;}
+vec3 trace(vec3 p,vec3 d,float t){
+  float T=1.;vec3 C=vec3(0);
+  for(int i=0;i<20;i++){float ds=.030+t*.15;vec3 q=p+d*(t+ds*.5),u=volUV(q);if(any(lessThan(u,vec3(0)))||any(greaterThan(u,vec3(1))))break;
+    vec2 m=textureLod(uDens,u,0.).rg;float a=1.-exp(-m.r*SIGMA*ds*.8);
+    if(a>.01){vec3 E=textureLod(uVolA,u,0.).rgb*.3+uSH[0]*textureLod(uVis,u,0.).x;if(uShadowP.w>.5)E+=uSunCol*sun1(q)*.4;C+=T*a*mix(vec3(.05,.085,.04),vec3(.92),m.g)/PI*E;T*=1.-a;if(T<.03)break;}
+    t+=ds;}
+  if(T<.03)return C;
+  if(d.y<-.02){vec3 g=p+d*(max(p.y,.02)/-d.y);vec2 uv=g.xz/(2.*uGExt)+.5;if(max(abs(uv.x-.5),abs(uv.y-.5))<.49){vec4 l=textureLod(uGL,uv,0.);
+    vec3 E=uGCol[0]*l.x+uGCol[1]*l.y+uGCol[2]*l.z+uGCol[3]*l.w+skyE(vec3(0,1,0))*textureLod(uGV,uv,0.).x;if(uShadowP.w>.5)E+=uSunCol*max(uSunDir.y,0.)*sun1(g);return C+T*.92/PI*E;}}
+  return C+T*farL(d);}
+vec3 skyT(vec3 p,vec3 n,int dim){return PI*min(trace(p,cosDir(n,rnd2(dim)),.030),vec3(4.*lum(uSH[0])+.6));}
+struct Lamp{vec3 C;vec3 D;float r;};
+Lamp lamp(vec3 p,vec3 n,float wrap){
+  Lamp o;o.C=vec3(0);o.D=vec3(0,1,0);o.r=1.;vec3 u=clamp(volUV(p),vec3(0),vec3(.9999));ivec3 c=ivec3(u*uNGd);int cell=(c.x+int(uNGd.x)*(c.y+int(uNGd.y)*c.z))*4;
+  vec4 nr[4];for(int i=0;i<4;i++){int k=cell+i;nr[i]=texelFetch(uNG,ivec2(k&255,k>>8),0);}
+  float ws=0.,ph=0.;int pick=-1;
+  for(int i=0;i<14;i++){int li;float w;
+    if(i<8){int k=i*2+(rnd()>.5?1:0);li=int(nr[k>>2][k&3]);w=2.;}
+    else{li=min(int(rnd()*float(uNL)),uNL-1);float f=float(li);bool in_=any(equal(nr[0],vec4(f)))||any(equal(nr[1],vec4(f)))||any(equal(nr[2],vec4(f)))||any(equal(nr[3],vec4(f)));w=in_?0.:float(uNL)/6.;}
+    if(w<=0.||li<0)continue;vec4 l=texelFetch(uLights,ivec2(li,0),0);vec3 d=l.xyz-p;float r2=dot(d,d);
+    float f=lum(uGCol[int(l.w)])*texelFetch(uLights,ivec2(li,1),0).x*(sat((dot(n,d)/sqrt(r2+1e-6)+wrap)/(1.+wrap))+.03)/(r2+.0005);
+    w*=f;ws+=w;if(rnd()*ws<w){pick=li;ph=f;}}
+  if(pick<0||ph<=0.)return o;
+  vec4 l=texelFetch(uLights,ivec2(pick,0),0);vec3 d=l.xyz-p;float r2=dot(d,d),r=sqrt(r2);o.D=d/max(r,1e-4);o.r=r;
+  float a=min(.034,r*.42),L=r-2.*a,tau=0.;if(L>.01){int n=int(clamp(L/.045,1.,22.));float ds=L/float(n),j=rnd();for(int i=0;i<n;i++)tau+=textureLod(uDens,volUV(p+o.D*(a+ds*(float(i)+j))),0.).r*ds;}
+  o.C=uGCol[int(l.w)]*texelFetch(uLights,ivec2(pick,1),0).x/(r2+.0005)*exp(-tau*SIGMA*.62)/ph*ws;return o;}
+`;
+
   const SNOW = `
 uniform sampler2D uDetail;
 vec3 tri(vec3 p,vec3 n,float s){vec3 w=pow(abs(n),vec3(4.));w/=w.x+w.y+w.z;vec2 a=texture(uDetail,p.zy*s).xy*2.-1.,b=texture(uDetail,p.xz*s).xy*2.-1.,c=texture(uDetail,p.xy*s).xy*2.-1.;return vec3(0,a.y,a.x)*w.x+vec3(b.x,0,b.y)*w.y+vec3(c.x,c.y,0)*w.z;}
 // блёстки: кристаллы с собственной нормалью в ячейках мирового размера >= пикселя
 float glint(vec3 p,vec3 n,vec3 V,vec3 L){float d=length(uCam-p),s=exp2(ceil(log2(max(d*.0010,.0016))));vec3 q=p/s;ivec3 c=ivec3(floor(q));vec3 h=hash3(c);
   vec3 f=normalize(n+(hash3(c+7919)-.5)*1.9);float k=pow(max(dot(f,normalize(L+V)),0.),900.);float m=smoothstep(.5,.15,length(fract(q)-.3-.4*h));return k*m*step(.55,h.x);}
+#ifdef RTX
+#define GL .38
+#else
+#define GL .8
+#endif
 struct SnowIn{vec3 p,n,V;vec3 Esky;vec3 Evol;vec3 volDir;vec3 volCol;float sh;};
 vec3 shadeSnow(SnowIn s){
   const vec3 alb=vec3(.93,.95,.975);
@@ -64,8 +119,8 @@ vec3 shadeSnow(SnowIn s){
   vec3 c=alb/PI*E;
   // просвет тонкого снега против света
   c+=uSunCol*s.sh*vec3(.55,.75,1.)*.10*pow(sat(dot(-s.V,uSunDir)),4.);
-  c+=uSunCol*s.sh*(fresnel(vec3(.02),dot(s.V,normalize(s.V+uSunDir)))*specG(s.n,s.V,uSunDir,.38)+glint(s.p,s.n,s.V,uSunDir)*14.);
-  c+=s.volCol*(glint(s.p,s.n,s.V,s.volDir)*15.+.02*specG(s.n,s.V,s.volDir,.4));
+  c+=uSunCol*s.sh*(fresnel(vec3(.02),dot(s.V,normalize(s.V+uSunDir)))*specG(s.n,s.V,uSunDir,.38)+glint(s.p,s.n,s.V,uSunDir)*GL*14.);
+  c+=s.volCol*(glint(s.p,s.n,s.V,s.volDir)*GL*9.+.03*specG(s.n,s.V,s.volDir,.35));
   return c;}
 `;
 
@@ -74,7 +129,7 @@ vec3 shadeSnow(SnowIn s){
 layout(location=0) in vec3 aRoot; layout(location=1) in vec3 aOff; layout(location=2) in vec3 aC;
 layout(location=3) in vec4 i0; layout(location=4) in vec4 i1; layout(location=5) in vec4 i2;
 uniform mat4 uVP; uniform vec3 uEye; uniform vec4 uEyeDir; uniform float uWidth; uniform sampler2D uLights;
-out vec3 vP; out vec3 vAx; out vec4 vD; flat out vec4 vNear; flat out vec3 vI;
+invariant gl_Position; out vec3 vP; out vec3 vAx; out vec4 vD; flat out vec4 vNear; flat out vec3 vI;
 void main(){
   vec3 d=i1.xyz,up=abs(d.y)>.96?vec3(1,0,0):vec3(0,1,0),x=normalize(cross(up,d)),y=cross(d,x);
   float cr=cos(i1.w),sr=sin(i1.w);vec3 X=x*cr+y*sr,Y=y*cr-x*sr;
@@ -109,27 +164,23 @@ void material(vec3 V,out vec3 N,out vec3 alb,out float ao,out float frost){
   frost=smoothstep(.12,.55,frost);
   alb=mix(alb,vec3(.86,.89,.93),frost);}
 `;
-  const needleFS = HEAD + LIGHT + needleMat + `
+  const needleFS = rt => HEAD + LIGHT + (rt ? RT : '') + needleMat + `
 layout(location=0) out vec4 o;
 void main(){
   vec3 V=normalize(uCam-vP),N,alb;float ao,fr;material(V,N,alb,ao,fr);
-  Vol v=volume(vP);
-  float vis=skyVis(vP,N);
-  vec3 Es=skyE(N)*vis;
-  vec3 Ev=mix(volE(v,N),v.phi*.25,.30)+nearLight(vP,N,vNear,.35);
-  float sh=shadow(vP,N,gl_FragCoord.xy,6);float nl=dot(N,uSunDir);
-  vec3 Ed=uSunCol*sh*(max(nl,0.)*.85+.15*sat(nl*.5+.5));
-  vec3 c=alb/PI*(Es+Ev+Ed)*ao;
-  // просвечивание хвои
-  vec3 tr=mix(vec3(.10,.17,.035),vec3(.4,.45,.5),fr)/PI;
-  c+=tr*(uSunCol*sh*max(-nl,0.)*.55+volE(v,-N)*.30)*ao;
-  // восковой блеск
-  float F=mix(.045,.02,fr),a=mix(.30,.7,fr);
-  c+=uSunCol*sh*specG(N,V,uSunDir,a)*F*ao;
-  c+=v.phi*.6*v.r*specG(N,V,v.D,a+.12)*F*ao;
+  float F=mix(.045,.02,fr),a=mix(.27,.7,fr),nl=dot(N,uSunDir),sh=shadow(vP,N,gl_FragCoord.xy,${rt ? 8 : 4});
+  vec3 tr=mix(vec3(.10,.17,.035),vec3(.4,.45,.5),fr)/PI,R=reflect(-V,N),Ed=uSunCol*sh*(max(nl,0.)*.85+.15*sat(nl*.5+.5)),c;
+  c=tr*uSunCol*sh*max(-nl,0.)*.55*ao+uSunCol*sh*specG(N,V,uSunDir,a)*F*ao;
+` + (rt ? `  seed();ao=mix(ao,1.,.25);
+  vec3 Es=skyT(vP,N,1);Lamp l=lamp(vP,N,.3);float ld=dot(N,l.D);
+  c+=alb/PI*(Es+l.C*sat((ld+.3)/1.3)*.94+Ed)*ao+tr*l.C*sat(-ld)*.6*ao+l.C*specG(N,V,l.D,a)*F*ao;
+  c+=min(trace(vP,normalize(R+ball3(rnd2(3))*a*.5),.03),vec3(2.))*fresnel(vec3(F),dot(N,V))*ao*.8;
+` : `  Vol v=volume(vP);float vis=skyVis(vP,N);
+  vec3 Ev=mix(volE(v,N),v.phi*.25,.30)*1.6+nearLight(vP,N,vNear,.35);
+  c+=alb/PI*(skyE(N)*vis+Ev+Ed)*ao+tr*volE(v,-N)*.30*ao+v.phi*.6*v.r*specG(N,V,v.D,a+.12)*F*ao;
   vec3 nd=vNear.xyz-vP;float nr=dot(nd,nd);c+=uGCol[int(vNear.w)]/(nr+.0006)*specG(N,V,nd/sqrt(nr+1e-6),a)*F*ao;
-  vec3 R=reflect(-V,N);c+=textureLod(uSky,skyUV(vec3(R.x,abs(R.y),R.z)),5.).rgb*fresnel(vec3(F),dot(N,V))*vis*ao*.8;
-  o=vec4(fog(c,vP),1.);}
+  c+=textureLod(uSky,skyUV(vec3(R.x,abs(R.y),R.z)),5.).rgb*fresnel(vec3(F),dot(N,V))*vis*ao*.8;
+`) + `  o=vec4(fog(c,vP),1.);}
 `;
   const depthFS = HEAD + `void main(){}`;
 
@@ -159,38 +210,49 @@ void main(){vec3 p=aP,n=aN;vA=vec4(0);
   const woodGFS = HEAD + GOUT + `in vec3 vP; in vec3 vN;void main(){o0=vec4(sqrt(vec3(.06,.042,.03)),1.);o1=vec4(loc(normalize(vN)),.5*crownAO(vP));}`;
 
   /* ---------- Снег на ветвях ---------- */
-  const snowFS = HEAD + LIGHT + SNOW + `
+  const snowFS = rt => HEAD + (rt ? '#define RTX\n' : '') + LIGHT + SNOW + (rt ? RT : '') + `
 in vec3 vP; in vec3 vN; layout(location=0) out vec4 o;
 void main(){vec3 n0=normalize(vN),V=normalize(uCam-vP);
-  vec3 n=normalize(n0+tri(vP,n0,2.3)*.75+tri(vP+3.7,n0,9.)*.70);
+  vec3 n=normalize(n0+tri(vP,n0,2.3)*.75+tri(vP+3.7,n0,9.)*.85+tri(vP+1.3,n0,27.)*.55);
   if(dot(n,V)<0.)n=normalize(n-V*dot(n,V)*1.05);
-  SnowIn s;s.p=vP;s.n=n;s.V=V;float cr=texture(uDetail,vP.xz*6.+vP.y*3.).z;Vol v=volume(vP+n0*.02);
-  float vis=skyVis(vP+n0*.03,n);vis=mix(vis,1.,.10)*(.78+.4*cr);
-  s.Esky=skyE(n)*vis*mix(.72,1.,sat(n0.y*.5+.6));
-  vec3 soft=mix(volE(v,n),v.phi*.25,vec3(.38,.30,.24)); // рассеяние внутри снега
-  s.Evol=soft*(.72+.56*cr);s.volDir=v.D;s.volCol=v.phi*v.r*.5;
-  s.sh=shadow(vP,n0,gl_FragCoord.xy,10);
-  o=vec4(fog(shadeSnow(s),vP),1.);}
+  float cr=texture(uDetail,vP.xz*6.+vP.y*3.).z*.6+texture(uDetail,vP.zx*19.+vP.y*11.).z*.4,cav=.66+.62*cr;
+  SnowIn s;s.p=vP;s.n=n;s.V=V;
+` + (rt ? `  seed();
+  // подповерхностное рассеяние: свет входит в снег в соседней точке
+  vec3 off=ball3(rnd2(5))*.011*sqrt(rnd());off-=n0*dot(off,n0);vec3 q=vP+off+n0*.004;
+  vec3 ns=normalize(mix(n,n0,.35)+ball3(rnd2(6))*.30);
+  s.Esky=skyT(q+n0*.012,ns,1)*cav;Lamp l=lamp(q,ns,.35);
+  s.Evol=l.C*mix(vec3(.24,.21,.17),vec3(1),sat((dot(ns,l.D)+.35)/1.35))*cav*.94;s.volDir=l.D;s.volCol=l.C*.7;s.sh=shadow(q,n0,gl_FragCoord.xy,8);
+` : `  Vol v=volume(vP+n0*.02);float vis=mix(skyVis(vP+n0*.03,n),1.,.10);
+  s.Esky=skyE(n)*vis*mix(.72,1.,sat(n0.y*.5+.6))*cav;
+  s.Evol=mix(volE(v,n),v.phi*.25,vec3(.38,.30,.24))*cav*2.;s.volDir=v.D;s.volCol=v.phi*v.r*.5;s.sh=shadow(vP,n0,gl_FragCoord.xy,6);
+`) + `  o=vec4(fog(shadeSnow(s),vP),1.);}
 `;
 
   /* ---------- Земля ---------- */
   const groundVS = HEAD + `
 layout(location=0) in vec3 aP; layout(location=1) in vec3 aN; uniform mat4 uVP; out vec3 vP; out vec3 vN;
 void main(){vP=aP;vN=aN;gl_Position=uVP*vec4(aP,1.);}`;
-  const groundFS = HEAD + LIGHT + SNOW + `
-in vec3 vP; in vec3 vN; layout(location=0) out vec4 o; uniform sampler2D uGH,uGL,uGV; uniform float uGExt;
+  const groundFS = rt => HEAD + (rt ? '#define RTX\n' : '') + LIGHT + SNOW + (rt ? RT : '') + `
+in vec3 vP; in vec3 vN; layout(location=0) out vec4 o; uniform sampler2D uGH,uFS;
 void main(){
   vec2 uv=vP.xz/(2.*uGExt)+.5;float inn=smoothstep(1.,.86,max(abs(uv.x-.5),abs(uv.y-.5))*2.);
   vec3 n0=normalize(vN),V=normalize(uCam-vP);vec4 h=texture(uGH,uv);
   vec3 nb=normalize(mix(n0,vec3(h.y,sqrt(max(1.-h.y*h.y-h.z*h.z,.05)),h.z),inn));
-  vec2 d1=texture(uDetail,vP.xz*.9).xy*2.-1.,d2=texture(uDetail,vP.zx*3.7+.3).xy*2.-1.,d3=texture(uDetail,vP.xz*.11).xy*2.-1.;
-  vec3 n=normalize(nb+vec3(d1.x*.20+d2.y*.22+d3.x*.10,0.,d1.y*.20+d2.x*.22+d3.y*.10));
+  vec2 d1=texture(uDetail,vP.xz*.9).xy*2.-1.,d2=texture(uDetail,vP.zx*3.7+.3).xy*2.-1.,d3=texture(uDetail,vP.xz*.11).xy*2.-1.,d4=texture(uDetail,vP.xz*13.).xy*2.-1.;
+  vec3 n=normalize(nb+vec3(d1.x*.20+d2.y*.24+d3.x*.12+d4.x*.26,0.,d1.y*.20+d2.x*.24+d3.y*.12+d4.y*.26));
   if(dot(n,V)<0.02)n=normalize(n+V*(.02-dot(n,V)));
   float cav=mix(1.,h.w,inn),vis=mix(1.,texture(uGV,uv).x,inn)*cav;
   vec4 g=texture(uGL,uv)*inn;vec3 E=uGCol[0]*g.x+uGCol[1]*g.y+uGCol[2]*g.z+uGCol[3]*g.w;
   vec3 L=normalize(vec3(0,1.5,0)-vP);float k=max(dot(n,L)+.12,0.)/max(L.y+.12,.12);
   SnowIn s;s.p=vP;s.n=n;s.V=V;s.Esky=skyE(n)*vis;s.Evol=E*min(k,2.6)*mix(.55,1.,cav);s.volDir=L;s.volCol=E*.6;
-  s.sh=shadow(vP,nb,gl_FragCoord.xy,14)*smoothstep(-.14,.17,dot(nb,uSunDir));
+  s.sh=shadow(vP,nb,gl_FragCoord.xy,${rt ? 10 : 8})*smoothstep(-.14,.17,dot(nb,uSunDir));
+  // самозатенение следов и застругов: короткий луч к светилу по карте высот
+  if(inn>0.&&s.sh>0.){float sl=uSunDir.y/max(length(uSunDir.xz),.05),oc=0.,j=ign(gl_FragCoord.xy+mod(float(uFrame),64.)*5.588238);vec2 dr=normalize(uSunDir.xz);
+    for(int i=0;i<7;i++){float t=.018*pow(1.52,float(i)+j);oc=max(oc,(textureLod(uGH,uv+dr*t/(2.*uGExt),0.).x-h.x-t*sl)/(.006+t*.05));}s.sh*=1.-sat(oc)*inn;}
+  // тени и затенение от леса
+  vec2 fu=vP.xz/140.+.5;if(max(abs(fu.x-.5),abs(fu.y-.5))<.5){vec2 f=texture(uFS,fu).rg;float e=smoothstep(.5,.42,max(abs(fu.x-.5),abs(fu.y-.5)));s.sh*=1.-f.x*e;s.Esky*=1.-.72*f.y*e;}
+${rt ? `  if(dot(vP.xz,vP.xz)<90.){seed();vec3 E1=skyT(vP+nb*.02,normalize(mix(n,nb,.4)),1)*cav;s.Esky=mix(E1,s.Esky,smoothstep(50.,90.,dot(vP.xz,vP.xz)));}` : ''}
   o=vec4(fog(shadeSnow(s),vP),1.);}
 `;
 
@@ -200,6 +262,7 @@ in vec3 vP; in vec3 vN; layout(location=0) out vec4 o; uniform int uMat; uniform
 void main(){vec3 N=normalize(vN),V=normalize(uCam-vP),alb;float rough=.6,F0=.04;
   if(uMat==0){float a=atan(vP.z,vP.x);vec4 b=texture(uDetail,vec2(a*.9,vP.y*1.1)),b2=texture(uDetail,vec2(a*2.5,vP.y*3.));N=normalize(N+vec3(b.x-.5,b.y-.5,b2.x-.5)*1.3);
     alb=mix(vec3(.045,.03,.022),vec3(.13,.09,.065),b.z*b2.z*1.8);if(dot(vP.xz,vP.xz)>.008)alb*=.35;float f=smoothstep(.95,1.25,N.y+b.z*.6)*(dot(vP.xz,vP.xz)>.008?.12:.8);alb=mix(alb,vec3(.88,.91,.95),f);}
+  else if(uMat==2){vec3 h=hash3(ivec3(floor(vP*vec3(9.,1.,9.))));alb=mix(vec3(.20,.125,.055),vec3(.34,.25,.13),h.x);float f=texture(uDetail,vP.xz*9.+vP.y*4.).z;alb=mix(alb,vec3(.85,.89,.93),smoothstep(.50,.72,f)*.8);if(dot(N,V)<0.)N=-N;rough=.7;}
   else{alb=vec3(.012,.03,.016);rough=.35;}
   Vol v=volume(vP);float vis=skyVis(vP,N),sh=shadow(vP,N,gl_FragCoord.xy,6);
   vec3 c=alb/PI*(skyE(N)*vis+volE(v,N)+uSunCol*sh*max(dot(N,uSunDir),0.));
@@ -217,13 +280,18 @@ void main(){vec3 N=normalize(vN),V=normalize(uCam-vP);int g=int(vA.w);float ph=f
   o=vec4(min(c,vec3(70.)),1.);}
 `;
   const starFS = HEAD + LIGHT + `
-in vec3 vP; in vec3 vN; flat in vec3 vF; in vec3 vL; in float vE; layout(location=0) out vec4 o; uniform float uStar;
-void main(){vec3 N=normalize(vF),V=normalize(uCam-vP);if(dot(N,V)<0.)N=-N;float f=max(dot(N,V),0.);
-  vec3 g=vec3(1.,.70,.30);vec3 R=reflect(-V,N);
-  float r=length(vL.xy),glow=exp(-r*13.)*1.6+.20+.5*smoothstep(.03,.0,vE);
-  vec3 c=vec3(1.,.56,.20)*uStar*glow*mix(.30,1.55,sat(dot(vN,normalize(vec3(-.55,.62,.55)))));
-  c+=g*(textureLod(uSky,skyUV(vec3(R.x,abs(R.y),R.z)),3.).rgb*.8+uSunCol*specG(N,V,uSunDir,.25)*shadow(vP,N,gl_FragCoord.xy,6)+.12*skyE(N));
-  c+=g*volume(vP).phi*.04;
+in vec3 vP; in vec3 vN; flat in vec3 vF; in vec3 vL; in float vE; layout(location=0) out vec4 o; uniform float uStar; uniform sampler2D uDetail;
+// звезда из чеканного золота; по кромке — цепочка мелких светодиодов, они её и освещают
+vec3 refl(vec3 R,float l){return mix(skyE(vec3(0,1,0))*.28,textureLod(uSky,skyUV(vec3(R.x,abs(R.y),R.z)),l).rgb,smoothstep(-.12,.06,R.y));}
+void main(){vec3 N=normalize(vF),V=normalize(uCam-vP);if(dot(N,V)<0.)N=-N;
+  vec3 d=texture(uDetail,vL.xy*2.7).xyz-.5,e=texture(uDetail,vL.yx*11.).xyz-.5;vec3 n=normalize(N+vec3(d.x+e.x*.8,d.y+e.y*.8,d.x-e.y)*.42);
+  float S=.6283185,an=mod(atan(vL.x,vL.y)+S,2.*S)-S;vec2 q=length(vL.xy)*vec2(cos(an),abs(sin(an))),A=vec2(.166,.004),B=vec2(.0555,.0405),ab=B-A;
+  float t=clamp(dot(q-A,ab)/dot(ab,ab),0.,1.),k=clamp(floor(t*6.),0.,5.),lit=0.,led=0.;
+  for(int i=-1;i<2;i++){float u=(clamp(k+float(i),0.,5.)+.5)/6.;vec2 w=q-(A+ab*u);float r2=dot(w,w);lit+=.00016/(r2+.00012);led=max(led,smoothstep(.0040,.0030,sqrt(r2)));}
+  vec3 g=vec3(1.,.69,.29),R=reflect(-V,n);float F=pow(1.-sat(dot(n,V)),5.);
+  vec3 c=mix(g,vec3(1),F)*(refl(R,3.)*.85+uSunCol*specG(n,V,uSunDir,.30)*shadow(vP,N,gl_FragCoord.xy,6)+volume(vP).phi*.10);
+  vec3 L=vec3(1.,.60,.26)*uStar;c+=g*L*(lit*.55+.055)*(.55+.9*sat(dot(n,normalize(V+vec3(0,.5,0)))));
+  c=mix(c,L*7.+refl(R,2.)*.1,led);
   o=vec4(c,1.);}
 `;
   const starVS = HEAD + `
@@ -233,9 +301,11 @@ vec3 rt(vec3 p){return vec3(p.x*uRot.x+p.z*uRot.y,p.y,-p.x*uRot.y+p.z*uRot.x);}
 void main(){vE=aE;vL=aP;vP=rt(aP)*uXf.w+uXf.xyz;vN=vF=rt(aN);gl_Position=uVP*vec4(vP,1.);}`;
 
   /* ---------- Ёлочные шары: трассировка отражений по вокселям + отражения ламп ---------- */
-  const ballFS = HEAD + LIGHT + SNOW + `
-in vec3 vP; in vec3 vN; flat in vec4 vA; in vec3 vL; layout(location=0) out vec4 o; uniform sampler2D uNear,uGL; uniform float uGExt;
+  const ballFS = rt => HEAD + (rt ? '#define RTX\n' : '') + LIGHT + SNOW + (rt ? RT : '') + `
+in vec3 vP; in vec3 vN; flat in vec4 vA; in vec3 vL; layout(location=0) out vec4 o; uniform sampler2D uNear;
 vec3 env(vec3 p,vec3 d,float rough){
+${rt ? `  return min(trace(p,normalize(d+ball3(rnd2(int(rough*90.)+2))*rough*rough*1.6),.012),vec3(12.));}
+vec3 env0(vec3 p,vec3 d,float rough){` : ''}
   float t=.03,T=1.;vec3 C=vec3(0);
   for(int i=0;i<22;i++){float ds=.045+t*.11;vec3 u=volUV(p+d*(t+ds*.5));if(any(lessThan(u,vec3(0)))||any(greaterThan(u,vec3(1))))break;
     vec2 m=textureLod(uDens,u,0.).rg;float a=1.-exp(-m.r*SIGMA*ds*.8);vec3 E=textureLod(uVolA,u,0.).rgb*.3+uSH[0]*textureLod(uVis,u,0.).x;
@@ -245,7 +315,7 @@ vec3 env(vec3 p,vec3 d,float rough){
   else{bg=textureLod(uSky,skyUV(d),rough*7.).rgb;float az=atan(d.z,d.x),h=.12+.05*sin(az*7.)+.035*sin(az*23.+1.)+.03*abs(fract(az*19.)-.5);bg=mix(bg*.25,bg,smoothstep(h-.02-rough*.2,h+.02+rough*.2,d.y));}
   return C+T*bg;}
 void main(){
-  vec3 N=normalize(vN),V=normalize(uCam-vP);int m=int(vA.x);float seed=vA.y;
+  vec3 N=normalize(vN),V=normalize(uCam-vP);int m=int(vA.x);float sd=vA.y;${rt ? 'seed();' : ''}
   if(vL.y>1.){ // металлический колпачок
     vec3 R=reflect(-V,N);vec3 c=vec3(.85,.66,.36)*env(vP,R,.35)*.9;o=vec4(fog(c,vP),1.);return;}
   vec3 tint,dif;float rough;float coat=1.;
@@ -256,20 +326,20 @@ void main(){
   else{tint=vec3(1.,.72,.36);dif=vec3(.22,.13,.045);rough=.34;coat=.3;
     vec3 g=hash3(ivec3(floor(vL*110.)))-.5;N=normalize(N+g*.75);}
   // тонкая неровность стекла
-  if(m!=4)N=normalize(N+tri(vL*.35+seed,N,1.)*.012);
+  if(m!=4)N=normalize(N+tri(vL*.35+sd,N,1.)*.012);
   float nv=max(dot(N,V),0.);vec3 R=reflect(-V,N);
   vec3 F=fresnel(tint*.92,nv),Fc=fresnel(vec3(.04),nv)*coat;
   vec3 e=env(vP+N*.01,R,rough);
   vec3 c=F*e+Fc*env(vP+N*.01,R,.0)*.7;
   Vol v=volume(vP+N*.03);float vis=skyVis(vP+N*.04,N),sh=shadow(vP+N*.01,N,gl_FragCoord.xy,8);
-  c+=dif/PI*(skyE(N)*vis+volE(v,N)+uSunCol*sh*max(dot(N,uSunDir),0.));
+  c+=dif/PI*(${rt ? 'skyT(vP+N*.01,N,9)' : 'skyE(N)*vis'}+volE(v,N)+uSunCol*sh*max(dot(N,uSunDir),0.));
   c+=uSunCol*sh*(F*specG(N,V,uSunDir,max(rough*rough,.012)+.01)+Fc*specG(N,V,uSunDir,.012));
   int b=int(vA.w);
   for(int i=0;i<28;i++){int li=int(texelFetch(uNear,ivec2(i,b),0).x);if(li<0)break;vec4 l=texelFetch(uLights,ivec2(li,0),0);vec3 d=l.xyz-vP;float r2=dot(d,d),r=sqrt(r2);d/=r;
     if(dot(N,d)<=0.)continue;float a=rough*rough+.0045/r;vec3 I=uGCol[int(l.w)]/r2;
     float en=(rough*rough+.002)/a;en*=en;c+=I*(F*specG(N,V,d,a)*en+Fc*specG(N,V,d,.002+.0045/r)*pow(.002/(.002+.0045/r),2.));}
   // снежок сверху
-  vec3 det=tri(vL*.5+seed*7.,normalize(vL),1.3);float f=smoothstep(.70,.80,vL.y+det.x*.22+det.z*.18-.12*seed);
+  vec3 det=tri(vL*.5+sd*7.,normalize(vL),1.3);float f=smoothstep(.70,.80,vL.y+det.x*.22+det.z*.18-.12*sd);
   if(f>0.){SnowIn s;s.p=vP;s.V=V;s.n=normalize(N+det*.6);s.Esky=skyE(s.n)*vis;s.Evol=volE(v,s.n);s.volDir=v.D;s.volCol=v.phi*.4;s.sh=sh;c=mix(c,shadeSnow(s),f);}
   o=vec4(fog(min(c,vec3(60.)),vP),1.);}
 `;
@@ -285,8 +355,8 @@ void main(){vec3 d=uCam-i0.xyz;float a=atan(d.x,d.z);float k=i0.w/uAt.w;
   p+=normalize(vec3(d.x,0,d.z))*.4;vP=p;gl_Position=uVP*vec4(p,1.);}
 `;
   const forestFS = HEAD + LIGHT + `
-in vec2 vUV; in vec3 vP; flat in vec4 vR; flat in float vS; in float vV; uniform sampler2D uA0,uA1; layout(location=0) out vec4 o;
-void main(){vec4 a=texture(uA0,vUV);vec4 b=texture(uA1,vUV);float al=a.a;
+in vec2 vUV; in vec3 vP; flat in vec4 vR; flat in float vS; in float vV; uniform sampler2D uA0,uA1; uniform vec4 uAt; layout(location=0) out vec4 o;
+void main(){vec2 ce=fract(vUV*uAt.xy);if(ce.y>.985||ce.y<.006||abs(ce.x-.5)>.488)discard;vec4 a=texture(uA0,vUV);vec4 b=texture(uA1,vUV);float al=a.a;
   float e=sat((al-.42)/max(fwidth(al)*1.2,.02)+.5);if(e<.02)discard;
   vec3 alb=a.rgb/max(al,.01);alb*=alb;vec4 q=b/max(al,.01);vec3 nl=q.xyz*2.-1.;nl.x*=vR.z;
   vec3 fwd=vec3(-vR.y,0,vR.x);vec3 N=normalize(vec3(vR.x,0,vR.y)*nl.x+vec3(0,1,0)*nl.y+fwd*nl.z+1e-4);
@@ -296,6 +366,20 @@ void main(){vec4 a=texture(uA0,vUV);vec4 b=texture(uA1,vUV);float al=a.a;
   // тёплый отсвет ёлки на ближних деревьях
   vec3 d=vec3(0,2.,0)-vP;float r2=dot(d,d);c+=alb/PI*(uGCol[0]+uGCol[1]+uGCol[2]+uGCol[3])*70./r2*sat(dot(N,d/sqrt(r2))*.5+.5)*ao;
   o=vec4(fog(c,vP),e);}
+`;
+
+  /* тени деревьев на снегу: силуэт, растянутый вдоль луча; размытие растёт с расстоянием */
+  const fshadowVS = HEAD + `
+layout(location=0) in vec2 aQ; layout(location=3) in vec4 i0; layout(location=4) in vec4 i1; uniform vec3 uL; uniform vec4 uAt; uniform float uAO;
+out vec2 vUV; out float vK; out vec2 vQ; flat out float vH;
+void main(){vec2 e=-normalize(uL.xz),r=vec2(-e.y,e.x);float k=i0.w/uAt.w,h=(uAt.w+.25)*k,len=h*length(uL.xz)/max(uL.y,.02);vec2 p;vQ=vec2(aQ.x,aQ.y*2.-1.);
+  if(uAO>.5)p=i0.xz+vQ*uAt.z*k*1.25;
+  else{p=i0.xz+e*(aQ.y*len-.1*k)+r*aQ.x*uAt.z*k;float t=dot(-i0.xz,e);if(t>0.&&t<len&&abs(dot(i0.xz,r))<2.6+uAt.z*k*.6*(1.-t/len))p=vec2(1e4);}
+  vUV=(vec2(floor(i1.y*uAt.x*.999),i1.x)+vec2(aQ.x*.5+.5,aQ.y))/uAt.xy;vK=aQ.y*len;vH=k;gl_Position=vec4(p/70.,0.,1.);}
+`;
+  const fshadowFS = HEAD + `in vec2 vUV; in float vK; in vec2 vQ; flat in float vH; uniform sampler2D uA0; uniform float uAO; layout(location=0) out vec4 o;
+void main(){if(uAO>.5){float r=length(vQ);o=vec4(0,smoothstep(1.,.15,r),0,1);return;}
+  float l=2.+log2(1.+vK*.55),a=0.;for(int i=0;i<4;i++)a+=textureLod(uA0,vUV+(vec2(i&1,i>>1)-.5)*exp2(l)/vec2(textureSize(uA0,0)),l).a*.25;o=vec4(smoothstep(.12,.75,a)*smoothstep(1.,.93,vQ.y),0,0,1);}
 `;
 
   /* ---------- Небо: физическая атмосфера ---------- */
@@ -315,8 +399,8 @@ void main(){vec3 d=skyDir(uv);d.y=max(d.y,.002);d=normalize(d);vec3 p=vec3(0,R0+
   for(int i=0;i<44;i++){float a=float(i)/44.,b=float(i+1)/44.;a*=a;b*=b;float ds=(b-a)*L;vec3 q=p+d*(a+b)*.5*L;vec3 dn=den(length(q)-R0)*ds;O+=dn*.5;
     vec3 T=exp(-ext(O+od(q,uL)));S+=T*(dn.x*bR*(pr+.035)+dn.y*bM*(pm+.02));O+=dn*.5;}
   S+=vec3(.25,.42,1.)*lum(S)*.10; // многократное рассеяние
-  if(uCloud>0.){vec2 c=d.xz/(d.y+.09);float w=fbm(c*.55+vec2(3.,9.)),f=smoothstep(.46,.86,fbm(c*vec2(.5,1.3)+w*1.6))*smoothstep(.0,.22,d.y)*uCloud;
-    vec3 Tc=exp(-ext(od(normalize(p+d*1.)*(R0+8e3),uL)));S=mix(S,S*.75+Tc*(.012+.05*pow(sat(mu),6.)),f);}
+  if(uCloud>0.){vec2 c=d.xz/(d.y+.09);float w=fbm(c*.55+vec2(3.,9.)),f=smoothstep(.40,.82,fbm(c*vec2(.45,1.15)+w*1.5))*smoothstep(.02,.24,d.y)*uCloud;
+    vec3 Tc=exp(-ext(od(normalize(p+d*1.)*(R0+8e3),uL)));S=mix(S,S*.8+Tc*(.030+.09*pow(sat(mu*.5+.5),8.))+vec3(lum(S))*.35,f);}
   S*=uK;S=S/(1.+lum(S)/uLim)+uMS*mix(1.35,.8,sat(d.y*1.3));o=vec4(S,1.);}
 `;
   const skyFS = HEAD + `in vec2 uv; layout(location=0) out vec4 o; uniform sampler2D uSky; uniform mat4 uIVP; uniform vec3 uCam; uniform float uStars; uniform vec3 uMoonDir; uniform float uMoon; uniform vec3 uSunDisk; uniform float uPix;
@@ -382,7 +466,7 @@ void main(){vec2 x=(uv-.5)*2.*uGExt;vec3 p=vec3(x.x,textureLod(uGH,uv,0.).x+.04,
 `;
 
   /* ---------- Снегопад ---------- */
-  const flakeVS = HEAD + LIGHT + `uniform mat4 uVP,uView; uniform float uTime,uPx,uFocus,uApt; uniform vec2 uRes; out vec2 vQ; out vec4 vC; out float vZ;
+  const flakeVS = HEAD + LIGHT + AGX + `uniform mat4 uVP,uView; uniform float uTime,uPx,uFocus,uApt,uExp; uniform vec2 uRes; out vec2 vQ; out vec4 vC; out float vZ;
 void main(){vec2 q=vec2(gl_VertexID&1,(gl_VertexID>>1)&1)*2.-1.;if(gl_VertexID==3)q=vec2(1,-1);if(gl_VertexID==4)q=vec2(-1,1);if(gl_VertexID==5)q=vec2(1,1);
   vec3 h=hash3(ivec3(gl_InstanceID,17,3)),g=hash3(ivec3(gl_InstanceID,5,71));vec3 B=vec3(15.,8.,15.);
   float v=.55+.5*g.x;vec3 p=h*B+vec3(.22*uTime+.18*sin(uTime*(.5+g.y)+g.z*6.3),-v*uTime,.10*uTime+.18*cos(uTime*(.6+g.x)+g.y*6.3));
@@ -390,10 +474,10 @@ void main(){vec2 q=vec2(gl_VertexID&1,(gl_VertexID>>1)&1)*2.-1.;if(gl_VertexID==
   float r=mix(.0016,.0040,g.y*g.y),px=r*uPx/max(z,.01),coc=uApt*abs(1./uFocus-1./max(z,.01))*uRes.y*.8,R=max(sqrt(px*px+coc*coc),.85);
   float al=min(px*px/(R*R)*1.0,1.)*smoothstep(.25,.7,z)*smoothstep(7.4,6.,length(p-c));if(p.y<0.)al=0.;
   Vol vo=volume(p);vec3 E=skyE(vec3(0,1,0))*.8+vo.phi*.5+uSunCol*(.35+2.5*pow(sat(dot(normalize(p-uCam),uSunDir)),6.));
-  vC=vec4(E*.9/PI+skyFog(normalize(p-uCam))*.55,al);vQ=q*1.15;vZ=z;gl_Position=uVP*vec4(p,1.);gl_Position.xy+=q*1.15*R*2./uRes*gl_Position.w;if(z<.1||al<=0.)gl_Position=vec4(2,2,2,1);}
+  vC=vec4(E*.9/PI+skyFog(normalize(p-uCam))*.55,al);vC.rgb=agx(vC.rgb*uExp);vQ=q*1.15;vZ=z;gl_Position=uVP*vec4(p,1.);gl_Position.xy+=q*1.15*R*2./uRes*gl_Position.w;if(z<.1||al<=0.)gl_Position=vec4(2,2,2,1);}
 `;
-  const flakeFS = HEAD + `in vec2 vQ; in vec4 vC; in float vZ; uniform sampler2D uDepth; uniform vec2 uNF; layout(location=0) out vec4 o;
-void main(){float d=texelFetch(uDepth,ivec2(gl_FragCoord.xy),0).r*2.-1.,z=2.*uNF.x*uNF.y/(uNF.y+uNF.x-d*(uNF.y-uNF.x));if(z<vZ)discard;float a=vC.a*smoothstep(1.,.45,length(vQ));o=vec4(vC.rgb*a,a);}
+  const flakeFS = HEAD + `in vec2 vQ; in vec4 vC; in float vZ; uniform sampler2D uDepth; uniform vec2 uNF,uRes; layout(location=0) out vec4 o;
+void main(){float d=textureLod(uDepth,gl_FragCoord.xy/uRes,0.).r*2.-1.,z=2.*uNF.x*uNF.y/(uNF.y+uNF.x-d*(uNF.y-uNF.x));if(z<vZ)discard;float a=vC.a*smoothstep(1.,.45,length(vQ));o=vec4(vC.rgb*a,a);}
 `;
 
   /* ---------- Постобработка ---------- */
@@ -407,11 +491,11 @@ void main(){float z=textureLod(uDepth,uv,0.).r;vec4 a=uIVP*vec4(vec3(uv,z)*2.-1.
     if(uShadowP.w>.5){vec3 s=(uShadowM*vec4(q,1.)).xyz*.5+.5;S+=uSunCol*ph*(all(greaterThan(s,vec3(0)))&&all(lessThan(s,vec3(1)))?step(s.z-.001,textureLod(uShadow,s.xy,0.).r):1.);}}
   o=vec4(S*ds*uHaze,1.);}
 `;
-  const taaFS = POST + `uniform sampler2D uCur,uHist,uDepth,uAir; uniform mat4 uIVP,uPVP; uniform float uBlend,uGamma,uPhoto; uniform vec2 uRes;
+  const taaFS = POST + `uniform sampler2D uCur,uHist,uDepth,uAir; uniform mat4 uIVP,uPVP; uniform float uBlend,uGamma; uniform vec2 uRes;
 vec3 enc(vec3 c){c/=1.+lum(c);return vec3(dot(c,vec3(.25,.5,.25)),dot(c,vec3(.5,0,-.5)),dot(c,vec3(-.25,.5,-.25)));}
 vec3 dec(vec3 y){vec3 c=vec3(y.x+y.y-y.z,y.x+y.z,y.x-y.y-y.z);return max(c,0.)/max(1.-lum(c),1e-3);}
 void main(){ivec2 q=ivec2(gl_FragCoord.xy);vec3 air=textureLod(uAir,uv,0.).rgb,c=texelFetch(uCur,q,0).rgb;
-  if(uPhoto>0.){o=vec4(mix(texelFetch(uHist,q,0).rgb,min(c+air,vec3(80.)),uPhoto),1.);return;}
+  
   vec3 m=vec3(0),s=vec3(0),y0=enc(c);float zm=1.;ivec2 mx=ivec2(uRes)-1;
   for(int i=0;i<9;i++){ivec2 k=clamp(q+ivec2(i%3-1,i/3-1),ivec2(0),mx);vec3 y=enc(texelFetch(uCur,k,0).rgb);m+=y;s+=y*y;zm=min(zm,texelFetch(uDepth,k,0).r);}
   m/=9.;s=sqrt(max(s/9.-m*m,0.));
@@ -422,6 +506,15 @@ void main(){ivec2 q=ivec2(gl_FragCoord.xy);vec3 air=textureLod(uAir,uv,0.).rgb,c
   vec4 H=vec4(textureLod(uHist,vec2(b.x,a.y),0.).rgb,1.)*(w12.x*w0.y)+vec4(textureLod(uHist,vec2(a.x,b.y),0.).rgb,1.)*(w0.x*w12.y)+vec4(textureLod(uHist,b,0.).rgb,1.)*(w12.x*w12.y)+vec4(textureLod(uHist,vec2(e.x,b.y),0.).rgb,1.)*(w3.x*w12.y)+vec4(textureLod(uHist,vec2(b.x,e.y),0.).rgb,1.)*(w12.x*w3.y);
   vec3 h=enc(max(H.rgb/H.a-air,0.));vec3 dv=h-m,un=abs(dv/max(s*uGamma,1e-4));float k=max(un.x,max(un.y,un.z));if(k>1.)h=m+dv/k;
   o=vec4(dec(mix(h,y0,uBlend))+air,1.);}
+`;
+  const accFS = POST + `uniform sampler2D uCur,uAir,uDepth;uniform vec2 uNF;uniform vec3 uLens;uniform float uSample;
+// промежутки между точками линзы заполняются случайным сдвигом в пределах пятна размытия соседа
+void main(){ivec2 q=ivec2(gl_FragCoord.xy),m=textureSize(uCur,0)-1;vec2 h=fract(vec2(ign(gl_FragCoord.xy),ign(gl_FragCoord.yx+47.))+uSample*vec2(.7548776662,.5698402910));
+  float R=uLens.x*uLens.z,a=h.y*6.28319;vec2 d=vec2(cos(a),sin(a))*sqrt(h.x)*min(R*4.,14.);ivec2 p=clamp(q+ivec2(round(d)),ivec2(0),m);
+  float z=texelFetch(uDepth,p,0).r;z=2.*uNF.x*uNF.y/(uNF.y+uNF.x-(z*2.-1.)*(uNF.y-uNF.x));if(length(d)>R*abs(1./z-uLens.y))p=q;
+  o=vec4(min(texelFetch(uCur,p,0).rgb+textureLod(uAir,uv,0.).rgb,vec3(40.)),1.);}
+`;
+  const seedFS = POST + `uniform sampler2D uA,uB;uniform float uS;void main(){vec4 a=texelFetch(uA,ivec2(gl_FragCoord.xy),0),b=texelFetch(uB,ivec2(gl_FragCoord.xy),0);o=vec4(mix(a.rgb/max(a.a,1.),b.rgb/max(b.a,1.),uS),1.);}
 `;
   const dofFS = POST + `uniform sampler2D uSrc,uDepth; uniform vec2 uRes,uNF; uniform float uFocus,uApt; uniform int uTaps;
 float lz(vec2 u){float d=textureLod(uDepth,u,0.).r*2.-1.;return 2.*uNF.x*uNF.y/(uNF.y+uNF.x-d*(uNF.y-uNF.x));}
@@ -437,26 +530,25 @@ void main(){ivec2 q=ivec2(gl_FragCoord.xy),mx=textureSize(uSrc,0)-1;vec4 c=W(tex
   c.rgb=mix(c.rgb,s.rgb/16.,a);o=vec4(c.rgb/max(1.-lum(c.rgb)*.22,.02),1.);}
 `;
   const downFS = POST + `uniform sampler2D uSrc; uniform vec2 uTx; uniform float uFirst;
-vec3 S(float x,float y){return textureLod(uSrc,uv+vec2(x,y)*uTx,0.).rgb;}vec4 K(vec3 c){float w=uFirst>.5?1./(1.+lum(c)*.25):1.;return vec4(c*w,w);}
+vec3 S(float x,float y){vec4 c=textureLod(uSrc,uv+vec2(x,y)*uTx,0.);return c.rgb/max(c.a,1.);}vec4 K(vec3 c){float w=uFirst>.5?1./(1.+lum(c)*.25):1.;return vec4(c*w,w);}
 void main(){vec3 a=S(-2.,2.),b=S(0.,2.),c=S(2.,2.),d=S(-2.,0.),e=S(0.,0.),f=S(2.,0.),g=S(-2.,-2.),h=S(0.,-2.),i=S(2.,-2.),j=S(-1.,1.),k=S(1.,1.),l=S(-1.,-1.),m=S(1.,-1.);
   vec4 r=K((j+k+l+m)*.25)*.5+K((a+b+d+e)*.25)*.125+K((b+c+e+f)*.25)*.125+K((d+e+g+h)*.25)*.125+K((e+f+h+i)*.25)*.125;o=vec4(r.rgb/r.a,1.);}
 `;
   const upFS = POST + `uniform sampler2D uSrc,uBase; uniform vec2 uTx; uniform float uMix;
 void main(){vec3 s=vec3(0);for(int i=0;i<9;i++){vec2 d=vec2(i%3-1,i/3-1);s+=textureLod(uSrc,uv+d*uTx,0.).rgb*(2.-abs(d.x))*(2.-abs(d.y));}o=vec4(textureLod(uBase,uv,0.).rgb+s/16.*uMix,1.);}
 `;
-  const finalFS = POST + `uniform sampler2D uSrc,uBloom; uniform float uExp,uBloomK,uFrame,uGrain,uFade; uniform vec2 uRes;
-vec3 agx(vec3 v){v=mat3(.842479062253094,.0423282422610123,.0423756549057051,.0784335999999992,.878468636469772,.0784336,.0792237451477643,.0791661274605434,.879142973793104)*v;
-  v=(clamp(log2(max(v,1e-10)),-12.47393,4.026069)+12.47393)/16.5;vec3 x=v*v,y=x*x;v=15.5*y*x-40.14*y*v+31.96*y-6.868*x*v+.4298*x+.1191*v-.00232;
-  float l=dot(v,vec3(.2126,.7152,.0722));v=pow(max(v,0.),vec3(1.46));l=pow(max(l,0.),1.46);v=l+1.28*(v-l);
-  v=mat3(1.19687900512017,-.0528968517574562,-.0529716355144438,-.0980208811401368,1.15190312990417,-.0980434501171241,-.0990297440797205,-.0989611768448433,1.15107367264116)*v;return sat(v);}
-void main(){vec2 q=uv-.5;vec3 c=textureLod(uSrc,uv,0.).rgb;vec3 b=textureLod(uBloom,uv,0.).rgb;
+  /* итог: живой кадр и/или два накопленных кадра (две фазы мерцания гирлянды) */
+  const finalFS = POST + AGX + `uniform sampler2D uSrc,uBloom,uA,uB,uBA,uBB; uniform float uExp,uBloomK,uFrame,uGrain,uFade,uAcc,uS; uniform vec2 uRes;
+void main(){vec2 q=uv-.5;vec3 c=vec3(0),b=vec3(0);
+  if(uAcc<1.){c=textureLod(uSrc,uv,0.).rgb;b=textureLod(uBloom,uv,0.).rgb;}
+  if(uAcc>0.){vec4 x=textureLod(uA,uv,0.),y=textureLod(uB,uv,0.);c=mix(c,mix(x.rgb/max(x.a,1.),y.rgb/max(y.a,1.),uS),uAcc);b=mix(b,mix(textureLod(uBA,uv,0.).rgb,textureLod(uBB,uv,0.).rgb,uS),uAcc);}
   c=mix(c,b,uBloomK);float a=uRes.x/uRes.y;float v=1.-.42*pow(length(q*vec2(min(a,1.8)/1.6,1.))*1.15,2.6);c=agx(c*uExp*v*uFade);
   float g=ign(gl_FragCoord.xy+17.*mod(uFrame,61.))+ign(gl_FragCoord.yx+31.*mod(uFrame,53.)+99.)-1.;c+=g*uGrain*(.35+c*(1.-c)*2.);
   o=vec4(c+(ign(gl_FragCoord.xy)-.5)/255.,1.);}
 `;
   const DK = '#define DK .62\n', put = (s, d) => s.replace('#version 300 es\n', '#version 300 es\n' + d);
   return {
-    HEAD, needleVS: put(needleVS, '#define LIT\n'), needlePlainVS: needleVS, needleFS, depthFS, needleGFS, meshVS, instVS: put(meshVS, '#define INST\n'), bulbVS: put(meshVS, '#define INST\n#define BULB\n'),
+    HEAD, needleVS: put(needleVS, '#define LIT\n'), needlePlainVS: needleVS, needleFS, fshadowVS, fshadowFS, accFS, seedFS, depthFS, needleGFS, meshVS, instVS: put(meshVS, '#define INST\n'), bulbVS: put(meshVS, '#define INST\n#define BULB\n'),
     snowGFS, woodGFS, snowFS, groundVS, groundFS, woodFS, bulbFS, starVS, starFS, ballFS, forestVS, forestFS, fsVS, atmoFS, skyFS,
     bakeFS: put(bakeFS, DK), bounceFS: put(bounceFS, DK), visFS: put(visFS, DK), combineFS, gbakeFS: put(gbakeFS, DK), gvisFS: put(gvisFS, DK),
     flakeVS, flakeFS, airFS, taaFS, dofFS, dof2FS, downFS, upFS, finalFS,

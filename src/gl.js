@@ -5,7 +5,7 @@ function createGL(canvas) {
   if (!gl) throw new Error('В этом браузере нет WebGL2.');
   if (!gl.getExtension('EXT_color_buffer_float')) throw new Error('Видеокарта не поддерживает HDR-буферы (EXT_color_buffer_float).');
   gl.getExtension('OES_texture_float_linear');
-  const T = gl;
+  const T = gl, par = gl.getExtension('KHR_parallel_shader_compile');
   const FMT = {
     rgba16f: [T.RGBA16F, T.RGBA, T.HALF_FLOAT], rgba32f: [T.RGBA32F, T.RGBA, T.FLOAT], rgba8: [T.RGBA8, T.RGBA, T.UNSIGNED_BYTE],
     rg8: [T.RG8, T.RG, T.UNSIGNED_BYTE], r11: [T.R11F_G11F_B10F, T.RGB, T.HALF_FLOAT], depth: [T.DEPTH_COMPONENT24, T.DEPTH_COMPONENT, T.UNSIGNED_INT],
@@ -40,6 +40,7 @@ function createGL(canvas) {
     };
     return {
       name,
+      get ready() { return !!ready || !par || gl.getProgramParameter(p, par.COMPLETION_STATUS_KHR); },
       use(vals) {
         if (!ready) ready = finish();
         gl.useProgram(p); return vals ? this.set(vals) : this;
